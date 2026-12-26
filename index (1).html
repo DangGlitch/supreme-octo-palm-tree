@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="sv"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AR-zombier</title>
+<style>
+body{margin:0;font:18px sans-serif;background:#111;color:#fff}
+button{font:bold 17px sans-serif;padding:15px 16px;margin:4px;border:0;border-radius:12px;background:#000a;color:#fff}
+#start{padding:24px}#ui{display:none;position:fixed;inset:0}
+#info{position:absolute;top:40px;left:12px;right:12px;text-align:center;text-shadow:0 0 4px #000}
+#aim{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);font-size:40px}
+#left{position:absolute;left:6px;bottom:20px;display:flex;flex-direction:column}
+#fire{position:absolute;right:12px;bottom:30px;width:110px;height:110px;border-radius:55px;background:#b00c}
+</style></head><body>
+<div id="start"><h1>AR-zombier</h1>
+<button data-mode="zombie">Zombievågor</button><button data-mode="peace">Lugnt läge</button>
+<p id="msg">Spela på en öppen, säker plats. Se upp när du går.</p></div>
+<div id="ui"><div id="info"></div><div id="aim">+</div>
+<div id="left"><button id="quit">Avsluta</button><button id="tree">Träd</button><button id="win">Fönster</button><button id="wall">Vägg</button><button id="waves">Starta vågor</button></div>
+<button id="fire">SKJUT</button></div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id), V=(x=0,y=0,z=0)=>new THREE.Vector3(x,y,z);
+const renderer=new THREE.WebGLRenderer({alpha:true,antialias:true});
+renderer.setPixelRatio(devicePixelRatio);renderer.setSize(innerWidth,innerHeight);renderer.xr.enabled=true;
+document.body.appendChild(renderer.domElement);
+const scene=new THREE.Scene(), camera=new THREE.PerspectiveCamera();
+scene.add(new THREE.HemisphereLight(0xffffff,0x444444,1.2));
+const world=new THREE.Group();scene.add(world);
+const mat=(c,o=1)=>new THREE.MeshLambertMaterial({color:c,transparent:o<1,opacity:o,side:THREE.DoubleSide});
+function mesh(geo,m,x=0,y=0,z=0,parent=world){const o=new THREE.Mesh(geo,m);o.position.set(x,y,z);parent.add(o);return o}
+const reticle=mesh(new THREE.RingGeometry(.07,.1,32).rotateX(-Math.PI/2),mat(0x00ff88),0,0,0,scene);
+reticle.matrixAutoUpdate=false;reticle.visible=false;
+
+let mode,session,hitSource,hit,floorY=null,wallStart,walls=[],targets=[],zombies=[],anims=[],wave=0,health=100,last=0,audio;
+const say=t=>$('info').textContent=t;
+function sound(f,len,type){const o=audio.createOscillator(),g=audio.createGain(),t=audio.currentTime;
+o.type=type;o.frequency.setValueAtTime(f,t);o.frequency.exponentialRampToValueAtTime(f/3,t+len);
+g.gain.setValueAtTime(.25,t);g.gain.exponentialRampToValueAtTime(.001,t+len);o.connect(g).connect(audio.destination);o.start();o.stop(t+len)}
+
+async function start(m){
+  if(!navigator.xr||!(await navigator.xr.isSessionSupported('immersive-ar'))){$('msg').textContent='AR stöds inte här. Öppna sidan i Chrome via https och installera Google Play-tjänster för AR.';return}
+  try{session=await navigator.xr.requestSession('immersive-ar',{requiredFeatures:['hit-test','dom-overlay'],domOverlay:{root:$('ui')}})}
+  catch(e){$('msg').textContent='Kunde inte starta AR: '+e.message;return}
+  mode=m;world.clear();walls=[];targets=[];zombies=[];anims=[];wave=0;health=100;floorY=null;wallStart=null;hit=null;
+  audio=audio||new AudioContext();
+  $('ui').style.display='block';$('start').style.display='none';$('waves').style.display=m=='zombie'?'':'none';
+  say('Rör mobilen långsamt tills en grön ring syns på golvet.');
+  renderer.xr.setReferenceSpaceType('local');await renderer.xr.setSession(session);
+  const viewer=await session.requestReferenceSpace('viewer');
+  hitSource=await session.requestHitTestSource({space:viewer});
+  session.addEventListener('end',()=>{hitSource=null;renderer.setAnimationLoop(null);$('ui').style.display='none';$('start').style.display='block'});
+  renderer.setAnimationLoop(tick);
+}
+document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>start(b.dataset.mode));
+
+function view(){const c=renderer.xr.getCamera();return{pos:V().setFromMatrixPosition(c.matrixWorld),dir:V(0,0,-1).transformDirection(c.matrixWorld)}}
+const floorHit=()=>hit&&hit.up.y>.8?hit.pos.clone():null;
+
+$('wall').onclick=()=>{const p=floorHit();if(!p)return say('Sikta på golvet vid väggens nederkant.');
+  if(!wallStart){wallStart=p;return say('Sikta på väggens andra ände och tryck Vägg igen.')}
+  const d=p.clone().sub(wallStart);
+  const w=mesh(new THREE.BoxGeometry(Math.hypot(d.x,d.z),2.5,.05),mat(0x3388ff,.2),(p.x+wallStart.x)/2,p.y+1.25,(p.z+wallStart.z)/2);
+  w.rotation.y=Math.atan2(-d.z,d.x);w.userData.type='wall';targets.push(w);walls.push({a:wallStart,b:p,mesh:w});wallStart=null;say('Vägg placerad.')};
+
+$('win').onclick=()=>{const v=view();const onWall=hit&&Math.abs(hit.up.y)<.3;
+  const p=onWall?hit.pos.clone():v.pos.clone().addScaledVector(v.dir,2);
+  const n=onWall?hit.up.clone():v.pos.clone().sub(p);n.y=0;n.normalize();
+  const w=mesh(new THREE.BoxGeometry(.9,.9,.02),mat(0xaaddff,.3),p.x+n.x*.06,p.y,p.z+n.z*.06);
+  w.rotation.y=Math.atan2(n.x,n.z);w.userData.type='window';targets.push(w);say('Fönster placerat. Skjut det!')};
+
+$('tree').onclick=()=>{const p=floorHit();if(!p)return say('Sikta på marken där trädet står.');
+  const t=new THREE.Group();t.position.copy(p);world.add(t);t.userData={type:'tree',hp:5};
+  mesh(new THREE.CylinderGeometry(.1,.14,2),mat(0x6b4423),0,1,0,t);
+  mesh(new THREE.SphereGeometry(.6),mat(0x227733,.85),0,2.3,0,t);targets.push(t)};
+
+function zombie(x,z){const g=new THREE.Group();g.position.set(x,floorY,z);world.add(g);
+  const skin=mat(0x6f8a4f),cloth=mat(new THREE.Color().setHSL(Math.random(),.25,.18)),legs=mat(0x2a2420),blood=mat(0x550000);
+  const cap=(r,l,m,px,py,pz,p=g)=>mesh(new THREE.CapsuleGeometry(r,l,4,10),m,px,py,pz,p);
+  cap(.2,.35,cloth,0,1.15,0);cap(.13,.08,skin,0,1.62,.04).rotation.z=.2;cap(.06,.12,blood,.03,1.15,.17);cap(.05,.03,blood,0,1.55,.16).rotation.z=1.57;
+  for(const s of[-1,1])mesh(new THREE.SphereGeometry(.025),new THREE.MeshBasicMaterial({color:0xff2200}),s*.05,1.66,.16,g);
+  const limbs=[];
+  for(const [px,py,r,l,m] of[[-.11,.85,.09,.67,legs],[.11,.85,.09,.67,legs],[-.29,1.38,.06,.52,skin],[.29,1.38,.06,.52,skin]]){
+    const j=new THREE.Group();j.position.set(px,py,0);g.add(j);cap(r,l,m,0,-(l/2+r),0,j);limbs.push(j)}
+  g.userData={type:'zombie',hp:3,limbs,t:Math.random()*6,speed:.35+Math.random()*.3};
+  zombies.push(g);targets.push(g)}
+
+// does the path a->b cross a marked wall (seen from above)?
+function blocked(a,b){const side=(p,q,r)=>Math.sign((q.x-p.x)*(r.z-p.z)-(q.z-p.z)*(r.x-p.x));
+  return walls.find(w=>side(a,b,w.a)!=side(a,b,w.b)&&side(w.a,w.b,a)!=side(w.a,w.b,b))}
+
+function nextWave(){wave++;const me=view().pos;let made=0;
+  for(let i=0;i<60&&made<2+wave;i++){const a=Math.random()*6.28,r=3+Math.random()*3,x=me.x+Math.sin(a)*r,z=me.z+Math.cos(a)*r;
+    if(!blocked(me,V(x,0,z))){zombie(x,z);made++}}}
+$('waves').onclick=()=>{const p=floorHit();if(!p)return say('Sikta på golvet först.');if(wave&&health>0)return;
+  zombies.forEach(z=>world.remove(z));targets=targets.filter(t=>t.userData.type!='zombie');zombies=[];
+  floorY=p.y;wave=0;health=100;walls.forEach(w=>w.mesh.material.opacity=0);nextWave()};
+$('quit').onclick=()=>session.end();
+
+const ray=new THREE.Raycaster();
+$('fire').onclick=()=>{const v=view();sound(180,.15,'sawtooth');navigator.vibrate&&navigator.vibrate(30);
+  ray.set(v.pos,v.dir);world.updateMatrixWorld();
+  const h=ray.intersectObjects(targets,true)[0];if(!h)return;
+  let o=h.object;while(!o.userData.type)o=o.parent;const u=o.userData,drop=()=>targets.splice(targets.indexOf(o),1);
+  if(u.type=='zombie'){u.hp-=h.point.y-o.position.y>1.45?3:1;sound(90,.3,'square');
+    if(u.hp<=0){drop();zombies.splice(zombies.indexOf(o),1);
+      anims.push({t:0,len:.7,step:k=>o.rotation.x=-1.57*k,done:()=>setTimeout(()=>world.remove(o),2000)})}}
+  else if(u.type=='window'){drop();o.material=mat(0x000000,.55);sound(2500,.4,'square');
+    for(let i=0;i<20;i++){const s=mesh(new THREE.CircleGeometry(.04+Math.random()*.07,3),mat(0xcceeff,.7));
+      const a=o.localToWorld(V(Math.random()*.8-.4,Math.random()*.8-.4,.05)),ground=floorY??a.y-1.2,b=V(a.x+Math.random()*.6-.3,ground,a.z+Math.random()*.6-.3);
+      anims.push({t:0,len:.6+Math.random()*.3,step:k=>{s.position.lerpVectors(a,b,k);s.position.y=a.y+(ground-a.y)*k*k;s.rotation.set(k*5,k*3,0)},done:()=>setTimeout(()=>world.remove(s),2500)})}}
+  else if(u.type=='tree'){u.hp--;say(u.hp?'Träffar kvar: '+u.hp:'Trädet faller!');
+    if(!u.hp){drop();const axis=V(v.dir.z,0,-v.dir.x).normalize();
+      anims.push({t:0,len:1.8,step:k=>o.quaternion.setFromAxisAngle(axis,1.55*k*k)})}}
+};
+
+function tick(time,frame){const dt=Math.min((time-last)/1000,.05);last=time;
+  if(frame&&hitSource){const ref=renderer.xr.getReferenceSpace(),r=frame.getHitTestResults(hitSource)[0],pose=r&&r.getPose(ref);
+    reticle.visible=!!pose;hit=null;
+    if(pose){reticle.matrix.fromArray(pose.transform.matrix);
+      hit={pos:V().setFromMatrixPosition(reticle.matrix),up:V().setFromMatrixColumn(reticle.matrix,1)}}}
+  anims=anims.filter(a=>{a.t+=dt;a.step(Math.min(a.t/a.len,1));if(a.t<a.len)return true;a.done&&a.done()});
+  if(wave&&health>0){const me=view().pos;
+    for(const z of zombies){const u=z.userData,d=V(me.x-z.position.x,0,me.z-z.position.z),dist=d.length();
+      z.visible=!blocked(me,z.position);
+      if(dist<.7){health-=10*dt;continue}
+      d.normalize();const w=blocked(z.position,z.position.clone().addScaledVector(d,.5));
+      if(w){const along=w.b.clone().sub(w.a);along.y=0;along.normalize();if(along.dot(d)<0)along.negate();d.copy(along)}
+      z.position.addScaledVector(d,u.speed*dt);z.rotation.set(.08,Math.atan2(d.x,d.z),0);
+      u.t+=dt*u.speed*7;const s=Math.sin(u.t);
+      u.limbs[0].rotation.x=s*.5;u.limbs[1].rotation.x=-s*.5;u.limbs[2].rotation.x=-1.4+s*.15;u.limbs[3].rotation.x=-1.4-s*.15;
+      if(Math.random()<dt*.08)sound(110,.8,'sawtooth')}
+    say(health>0?`Våg ${wave}  Hälsa ${Math.ceil(health)}  Zombier ${zombies.length}`:`GAME OVER på våg ${wave}. Tryck Starta vågor.`);
+    if(!zombies.length&&health>0)nextWave()}
+  renderer.render(scene,camera)}
+</script></body></html>
